@@ -103,6 +103,13 @@ class ReplayHarness:
             cameras = TESLA_CAMERAS if cameras == RING_CAMERAS else cameras
             ref_camera = "front" if ref_camera == "ring_front_center" else ref_camera
             self._log = TeslaLog(log_path, cameras)
+        elif (Path(log_path).expanduser() / "camera" / "front_camera" / "poses.json").exists():  # PandaSet layout
+            from rv.data.pandaset_log import PANDASET_CAMERAS, PandaSetLog
+
+            cameras = PANDASET_CAMERAS if cameras == RING_CAMERAS else cameras
+            ref_camera = "front_camera" if ref_camera == "ring_front_center" else ref_camera
+            max_skew_ms = max(max_skew_ms, 105.0)  # 10 Hz cameras fired as the LiDAR sweeps past them
+            self._log = PandaSetLog(log_path, cameras)
         else:
             self._log = AV2Log(log_path, cameras)
         self.log_id = self._log.log_id

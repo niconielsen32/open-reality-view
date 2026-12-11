@@ -7,7 +7,18 @@ use.** Nothing listed here is redistributed in this repository; everything is do
 
 Licences were read from each publisher's own page on 1 December 2026. Check them again before relying on them.
 
-## Needed by the default pipeline (`configs/reality_view_av2.yaml`)
+## Licence-clean pipeline (`configs/reality_view_pandaset.yaml`, see `docs/open_pipeline.md`)
+
+| Item | Role | Licence | Commercial use | Source |
+| --- | --- | --- | --- | --- |
+| PandaSet | Input clips, 3D boxes, training pairs for RV-Fix | CC BY 4.0 plus the PandaSet dataset terms (attribution; no re-identification of people; no use of the licensors' names for publicity) | Yes | [pandaset.org](https://pandaset.org) |
+| `depth-anything/Depth-Anything-V2-Small-hf` | Depth where the LiDAR has no return | Apache-2.0 | Yes | [model card](https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf) |
+| `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` | Base of RV-Fix, our repair model (VAE + transformer; our LoRA on top) | Apache-2.0 | Yes | [model card](https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B-Diffusers) |
+| `facebook/dinov2-small` | Feature loss while training RV-Fix (not needed to run) | Apache-2.0 | Yes | [model card](https://huggingface.co/facebook/dinov2-small) |
+
+Pictures and videos rendered from PandaSet scenes must credit PandaSet (Scale AI and Hesai), CC BY 4.0.
+
+## Needed by the Argoverse 2 pipeline (`configs/reality_view_av2.yaml`)
 
 | Item | Role | Licence | Commercial use | Source |
 | --- | --- | --- | --- | --- |

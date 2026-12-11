@@ -203,6 +203,13 @@ configs        reality_view_av2.yaml (current best), live_hd.yaml (older real-ti
 docs           ARCHITECTURE.md, DESIGN.md, EXPERIMENTS.md (every experiment and its verdict), STATUS.md, setup notes
 ```
 
+## Licence-clean pipeline
+
+`configs/reality_view_pandaset.yaml` runs on PandaSet (CC BY 4.0) with Depth Anything V2 Small (Apache-2.0) and
+**RV-Fix**, our own repair model (Wan 2.1 1.3B, Apache-2.0, plus our LoRA) in place of NVIDIA Difix. No
+research-only or non-commercial part is involved. How to get the data, make the training pairs, train and run:
+[`docs/open_pipeline.md`](docs/open_pipeline.md). The trained weights are not published yet.
+
 ## Limitations
 
 - **Speed.** About 0.2 frames per second with every step on. The target is 18 Hz; that needs our own learned

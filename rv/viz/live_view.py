@@ -24,17 +24,20 @@ RIGHT = ["ring_front_left", "ring_front_center", "ring_front_right"]
 # Tesla HW4 (6 cameras): same places in the layout
 TESLA_RIGHT = ["left_pillar", "front", "right_pillar"]
 TESLA_BOTTOM = ["left_repeater", "back", None, "right_repeater"]
+# PandaSet (6 cameras)
+PANDA_RIGHT = ["front_left_camera", "front_camera", "front_right_camera"]
+PANDA_BOTTOM = ["left_camera", "back_camera", None, "right_camera"]
 
 
 def _cam_cell(fs: FrameSet, cam: str, w: int, h: int) -> np.ndarray:
     if cam not in fs.images:
         c = np.zeros((h, w, 3), np.uint8)
-        _text(c, f"{cam.replace('ring_', '')}: no frame", (8, 20), 0.5, WARN)
+        _text(c, f"{cam.replace('ring_', '').replace('_camera', '')}: no frame", (8, 20), 0.5, WARN)
         return c
     img = fs.images[cam]
     step = max(1, min(img.shape[0] // h, img.shape[1] // w))  # cheap pre-decimation of full-res frames
     c = _fit(cv2.cvtColor(np.ascontiguousarray(img[::step, ::step]), cv2.COLOR_RGB2BGR), w, h)
-    _text(c, cam.replace("ring_", ""), (8, 20), 0.5, ACCENT)
+    _text(c, cam.replace("ring_", "").replace("_camera", ""), (8, 20), 0.5, ACCENT)
     return c
 
 
@@ -54,6 +57,8 @@ def compose(fs: FrameSet, main_bgr: np.ndarray, hud: dict, layout: str = "grid")
     _text(canvas, hud.get("geometry", ""), (24, 74), 0.5, GREY)
     tesla = "front" in fs.images
     right, bottom = (TESLA_RIGHT, TESLA_BOTTOM) if tesla else (RIGHT, BOTTOM)
+    if "front_camera" in fs.images:
+        right, bottom = PANDA_RIGHT, PANDA_BOTTOM
     if layout == "demo":
         _text(canvas, f"live world model from {len(fs.images)} cameras  |  causal  |  follow camera", (24, MAIN_H - 16), 0.5, GREY)
     else:

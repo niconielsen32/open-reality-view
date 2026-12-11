@@ -40,6 +40,8 @@ def main() -> None:
     for f0 in a.frames:
         cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
         fr = [cap.read()[1] for _ in range(8)]
+        if any(f is None for f in fr):  # clip shorter than this sample point
+            continue
         for ri, reg in enumerate(a.regions):
             x0, y0, x1, y1 = map(int, reg.split(","))
             rows = [np.hstack([cv2.resize(f[y0:y1, x0:x1], None, fx=2, fy=2, interpolation=cv2.INTER_NEAREST)

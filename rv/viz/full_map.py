@@ -67,6 +67,32 @@ def load_full_map(world: Path, parked: bool = True):
     return xyz, rgb, rad
 
 
+def clean_map(xyz, rgb, rad, cell: float = 0.2, min_block: int = 10, fill: float = 0.7, max_radius: float = 0.12):
+    """Torch tensors on one device -> the map without loose points and with thin areas closed.
+
+    Each point looks at the 3x3x3 block of `cell`-sized cells round it. Fewer than `min_block` points there: a loose
+    point (salt-and-pepper in the air and on the ground), dropped. Otherwise its radius grows to the local point
+    spacing (block area / count) so thinly observed surfaces draw closed instead of as separate dots.
+    """
+    import torch
+
+    q = torch.floor((xyz - xyz.min(0).values) / cell).long() + 1
+    key = (q[:, 0] << 42) | (q[:, 1] << 21) | q[:, 2]
+    uq, inv, cnt = torch.unique(key, return_inverse=True, return_counts=True)
+    blk = torch.zeros(len(uq), device=xyz.device)
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                k2 = uq + (dx << 42) + (dy << 21) + dz
+                pos = torch.searchsorted(uq, k2).clamp(max=len(uq) - 1)
+                blk += torch.where(uq[pos] == k2, cnt[pos], torch.zeros_like(cnt[pos])).float()
+    n = blk[inv]
+    keep = n >= min_block
+    spacing = torch.sqrt((3 * cell) ** 2 / n.clamp(min=1.0))  # points on a surface through the block
+    r = torch.maximum(rad, (fill * spacing).clamp(max=max_radius))
+    return xyz[keep], rgb[keep], r[keep]
+
+
 def route(world: Path) -> np.ndarray:
     """Ego poses of the drive, N x 4 x 4."""
     return np.stack([np.load(f)["T_we"] for f in sorted((Path(world) / "ticks").glob("*.npz"))])

@@ -27,7 +27,7 @@ from rv.geometry.camera import intrinsics_from_fov, look_at  # noqa: E402
 from rv.runtime.device import pick_device  # noqa: E402
 from rv.runtime.video import VideoWriter  # noqa: E402
 from rv.splat.raster_metal import render  # noqa: E402
-from rv.viz.full_map import load_full_map, route  # noqa: E402
+from rv.viz.full_map import clean_map, load_full_map, route  # noqa: E402
 
 
 def _board_c() -> float:
@@ -39,6 +39,20 @@ def _board_c() -> float:
         except (OSError, ValueError):
             pass
     return t
+
+
+def orbit(T: np.ndarray, high_h: float):
+    """One circle round the middle of the route, looking at it."""
+    p = T[:, :3, 3]
+    L = float(np.linalg.norm(np.diff(p, axis=0), axis=1).sum())
+    c = p[len(p) // 2]
+    R = max(45.0, 0.38 * L)
+    a = np.linspace(0, 2 * np.pi, 25) + np.arctan2(*(p[0] - c)[[1, 0]])
+    eyes = c + np.stack([R * np.cos(a), R * np.sin(a), np.full_like(a, high_h)], 1)
+    eyes[-1] = eyes[0]
+    tgts = np.repeat((c + np.array([0, 0, 2.0]))[None], len(a), 0)
+    u = np.linspace(0, 1, len(a)) * 2 * np.pi * R
+    return CubicSpline(u, eyes, bc_type="periodic"), CubicSpline(u, tgts), float(u[-1]), p
 
 
 def flight(T: np.ndarray, low_h: float, high_h: float):
@@ -90,6 +104,10 @@ def main() -> None:
     ap.add_argument("--high", type=float, default=70.0, help="height of the circle over the map (m)")
     ap.add_argument("--hfov", type=float, default=75.0)
     ap.add_argument("--no_parked", action="store_true", help="leave the parked vehicles out")
+    ap.add_argument("--orbit", action="store_true", help="one circle round the map instead of the full flight")
+    ap.add_argument("--raw_map", action="store_true", help="skip the map clean-up (loose points, thin areas)")
+    ap.add_argument("--repair", action="store_true", help="run the one-step repair pass (NVIDIA Difix) over every "
+                    "frame, with the temporal history of the drive pipeline; render width should be 1440")
     ap.add_argument("--frames_dir", default=None, help="keep the frames here as jpg and continue an interrupted "
                     "render from them; the video is encoded at the end")
     ap.add_argument("--stills", type=int, default=0, help="write this many evenly spaced jpg frames instead of a video")
@@ -102,9 +120,13 @@ def main() -> None:
     xyz = torch.from_numpy(m[0]).to(dev)
     rgb = torch.from_numpy(m[1]).to(dev).float() / 255
     rad = torch.from_numpy(m[2].astype(np.float32)).to(dev)
+    if not a.raw_map:
+        n0 = len(xyz)
+        xyz, rgb, rad = clean_map(xyz, rgb, rad)
+        print(f"map clean-up: {n0 - len(xyz)} loose points removed ({100 * (n0 - len(xyz)) / n0:.1f} %)", flush=True)
     meta = np.load(world / "static.npz")
     T = route(world)
-    eye_s, tgt_s, U, p = flight(T, a.low, a.high)
+    eye_s, tgt_s, U, p = orbit(T, a.high) if a.orbit else flight(T, a.low, a.high)
     W = a.width // 16 * 16
     H = int(round(W * 9 / 16 / 2) * 2)
     K = torch.tensor(intrinsics_from_fov(W, H, a.hfov), dtype=torch.float32, device=dev)
@@ -115,6 +137,14 @@ def main() -> None:
     if fdir is not None:
         fdir.mkdir(parents=True, exist_ok=True)
     wr = None if a.stills or fdir is not None else VideoWriter(str(Path(a.out).expanduser()), a.fps, (W, H))
+    refiner = stab = None
+    if a.repair:
+        from rv.compose.temporal_stab import TemporalStabilizer
+        from rv.generator.difix_refiner import DifixRefiner
+
+        refiner = DifixRefiner(dev, width=W, height=(H + 15) // 16 * 16)
+        if not a.stills:
+            stab = TemporalStabilizer(alpha=0.8, alpha_mover=0.5, clamp_gamma=1.25)
     print(f"{len(xyz)} points, flight {U:.0f} m, {len(idx)} frames at {W}x{H}", flush=True)
     with torch.no_grad():
         duty = float(os.environ.get("RV_DUTY", 1.0))
@@ -124,7 +154,8 @@ def main() -> None:
             if fdir is not None and (fdir / f"{j:05d}.jpg").exists():
                 continue
             f = i / max(1, n - 1)
-            f = f * f * (3 - 2 * f) * 0.3 + f * 0.7  # ease in and out
+            if not a.orbit:
+                f = f * f * (3 - 2 * f) * 0.3 + f * 0.7  # ease in and out
             eye, tgt = eye_s(f * U), tgt_s(f * U)
             gz = float(p[np.argmin(np.linalg.norm(p[:, :2] - eye[:2], axis=1)), 2]) - 0.33
             eye[2] = max(eye[2], gz + 1.5)
@@ -135,6 +166,15 @@ def main() -> None:
             T_wct = torch.tensor(T_wc, dtype=torch.float32, device=dev)
             al, de = clean_render(out.rgb, out.alpha, out.depth, K, T_wct, gz)
             img = ground_fill(out.rgb, al, de, K, T_wct, gz, bg, fade_m=250.0)
+            if refiner is not None:
+                hist = valid = mover = None
+                if stab is not None:
+                    hist, valid, mover = stab.warp(out.depth, torch.tensor(T_wc, dtype=torch.float64, device=dev), K, i / a.fps)
+                img = refiner(img.clamp(0, 1))
+                if stab is not None:
+                    if hist is not None:
+                        img = stab.blend(img, hist, valid, mover if mover is not None else torch.zeros_like(valid))
+                    stab.push(img.clamp(0, 1))
             arr = (img.clamp(0, 1) * 255).byte().cpu().numpy()[..., ::-1]
             if fdir is not None:
                 cv2.imwrite(str(fdir / f"{j:05d}.tmp.jpg"), arr, [cv2.IMWRITE_JPEG_QUALITY, 96])

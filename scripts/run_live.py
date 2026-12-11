@@ -61,6 +61,14 @@ def main() -> None:
     ap.add_argument("--view_cam", help="render from this real camera's pose / intrinsics instead of the follow camera")
     ap.add_argument("--pairs", help="with --view_cam: save (render before the fixer, real photo) pairs here")
     ap.add_argument("--pairs_every", type=int, default=2)
+    ap.add_argument("--pairs_shift", type=float, default=0.0,
+                    help="with --view_cam and no --hold_out: render from the camera moved sideways by 1 m up to this many "
+                         "metres, then warp the render back into the real camera. The photo is then an exact target")
+    ap.add_argument("--pairs_lift", type=float, default=0.0,
+                    help="like --pairs_shift, but the render camera is raised by 3 m up to this many metres, moved back and "
+                         "pitched down (a follow-camera view): the warped render has the thin, dotted look of surfaces "
+                         "seen from above")
+    ap.add_argument("--pairs_from", type=int, default=20, help="first tick that saves a pair (the map needs a moment to fill)")
     ap.add_argument("--dump", help="save the pre-refine frame, depth, poses and boxes per tick (offline iteration)")
     ap.add_argument("--drone", action="store_true",
                     help="slow cinematic drone shot around the car: one eased ~140 deg arc over the clip, rising, "
@@ -134,6 +142,8 @@ def main() -> None:
         source.ego_pad_fill = cfg.get("ego_pad_fill", 0.0)
         source.far_live_m = cfg.get("far_live_m", 0.0)
         source.far_ai_drop_m = cfg.get("far_ai_drop_m", 0.0)
+        source.far_consensus_m = cfg.get("far_consensus_m", 0.0)
+        source.far_consensus_hits = int(cfg.get("far_consensus_hits", 6))
         source.mover_soft_zone = cfg.get("mover_soft_zone_m", 0.0)
         source.sky_thin_filter = cfg.get("sky_thin_filter", False)
         source.occlusion_test = cfg.get("mover_occlusion_test", False)
@@ -193,6 +203,14 @@ def main() -> None:
 
         rw_, rh_ = cfg.get("refine_wh", [1024, 576])
         refiner = RVFixer(dev, cfg["rvfixer_lora"], width=rw_, height=rh_)
+    elif cfg.get("refine") == "rvfix":  # our own repair model on Wan 2.1 1.3B (Apache-2.0) + our LoRA
+        from rv.generator.rv_fix import RVFixRefiner
+
+        refiner = RVFixRefiner(dev, cfg["rvfix_ckpt"])
+    elif cfg.get("refine") == "rvrepair":  # our own repair model, trained from scratch (no outside generative weights)
+        from rv.generator.rv_repair import RVRepairRefiner
+
+        refiner = RVRepairRefiner(dev, cfg["rvrepair_ckpt"])
     elif cfg.get("refine"):  # final diffusion pass (SD-Turbo class)
         from rv.generator.diffusion_refine import DiffusionRefiner
 
@@ -610,6 +628,19 @@ def main() -> None:
                 vy0_ = int(np.clip(round(vs_ * Kc_[1, 2] - 0.5 * H), 0, max(0, round(vs_ * ih_) - H)))
                 K_t = torch.tensor([[vs_ * Kc_[0, 0], 0, vs_ * Kc_[0, 2]], [0, vs_ * Kc_[1, 1], vs_ * Kc_[1, 2] - vy0_], [0, 0, 1]],
                                    dtype=torch.float32, device=dev)
+                T_ego_cam_real_ = T_ego_cam
+                if args.pairs_shift > 0:  # sideways (camera x) and a little up / down (camera y)
+                    sh_ = np.eye(4)
+                    sh_[0, 3] = np.random.uniform(1.0, max(1.0, args.pairs_shift)) * np.random.choice([-1, 1])
+                    sh_[1, 3] = np.random.uniform(-0.3, 0.3)
+                    T_ego_cam = T_ego_cam @ sh_
+                elif args.pairs_lift > 0:  # up (camera -y), back (camera -z), pitched down at a point ahead on the real axis
+                    h_ = np.random.uniform(3.0, max(3.0, args.pairs_lift)); b_ = np.random.uniform(3.0, 10.0)
+                    th_ = np.arctan2(h_, np.random.uniform(12.0, 30.0) + b_)
+                    sh_ = np.eye(4)
+                    sh_[:3, :3] = [[1, 0, 0], [0, np.cos(th_), np.sin(th_)], [0, -np.sin(th_), np.cos(th_)]]
+                    sh_[:3, 3] = [np.random.uniform(-1.0, 1.0), -h_, -b_]
+                    T_ego_cam = T_ego_cam @ sh_
             T_cw = torch.tensor(se3_inv(T_we @ T_ego_cam), dtype=torch.float32, device=dev)
             rlap("r_gather_cam")
             gz_r = float(T_we[2, 3])
@@ -865,7 +896,7 @@ def main() -> None:
                                                 strength=cfg.get("shadow_strength", 0.5))[..., None]
             rlap("r_bg_fill_shadow")
             img_map = img
-            if view_ok and args.pairs and fs.tick_idx % args.pairs_every == 0 and fs.tick_idx >= 20:
+            if view_ok and args.pairs and fs.tick_idx % args.pairs_every == 0 and fs.tick_idx >= args.pairs_from:
                 import json
 
                 pd_ = Path(args.pairs).expanduser()
@@ -873,6 +904,30 @@ def main() -> None:
                 ph_ = cv2.resize(fs_full.images[vc_], (W, int(round(vs_ * ih_))), interpolation=cv2.INTER_AREA)[vy0_:vy0_ + H]
                 if ph_.shape[0] == H:
                     st_ = str(pd_ / f"{fs.tick_idx:05d}")
+                    if args.pairs_shift > 0 or args.pairs_lift > 0:
+                        # every pixel of the shifted render becomes a point (its depth; sky and fill far away) and is
+                        # drawn into the real camera. Gaps that open up keep the shifted picture: wrong content of
+                        # the kind a thin map shows.
+                        fin_ = torch.isfinite(out.depth) & (alpha_map > 0.5)
+                        d_ = torch.where(fin_, out.depth, torch.full_like(out.depth, 300.0))
+                        vv_, uu_ = torch.meshgrid(torch.arange(H, device=dev) + 0.5, torch.arange(W, device=dev) + 0.5, indexing="ij")
+                        pc_ = torch.stack([(uu_ - K_t[0, 2]) / K_t[0, 0] * d_, (vv_ - K_t[1, 2]) / K_t[1, 1] * d_, d_], -1).reshape(-1, 3)
+                        Twc_ = torch.tensor(T_we @ T_ego_cam, dtype=torch.float32, device=dev)
+                        wo_ = render(pc_ @ Twc_[:3, :3].T + Twc_[:3, 3], img.clamp(0, 1).reshape(-1, 3), (d_ / K_t[0, 0] * 0.75).reshape(-1),
+                                     K_t, torch.tensor(se3_inv(T_we @ T_ego_cam_real_), dtype=torch.float32, device=dev), W, H,
+                                     max_radius_px=3, fill_holes=1, near=0.3)
+                        wa_ = wo_.alpha.clamp(0, 1)
+                        img = wo_.rgb * wa_[..., None] + img * (1 - wa_[..., None])
+                        fa_ = render(pc_[fin_.reshape(-1)] @ Twc_[:3, :3].T + Twc_[:3, 3], torch.ones(int(fin_.sum()), 3, device=dev),
+                                     (d_ / K_t[0, 0] * 0.75).reshape(-1)[fin_.reshape(-1)], K_t,
+                                     torch.tensor(se3_inv(T_we @ T_ego_cam_real_), dtype=torch.float32, device=dev), W, H,
+                                     max_radius_px=3, fill_holes=1, near=0.3)
+                        alpha_map = fa_.alpha.clamp(0, 1)
+                        if args.pairs_lift > 0:  # the raised view shows other things in the gaps (sky, fill): the photo
+                            # goes there instead, and the trainer's keep loss teaches the model to leave it alone
+                            img = torch.where(alpha_map[..., None] > 0.5, wo_.rgb,
+                                              torch.from_numpy(ph_.copy()).to(dev).float() / 255)
+                        out = type(out)(img, alpha_map, fa_.depth, out.n_visible, out.n_fragments)
                     cv2.imwrite(st_ + "_render.jpg", (img.clamp(0, 1) * 255).byte().cpu().numpy()[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 95])
                     cv2.imwrite(st_ + "_target.jpg", ph_[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 95])
                     ax_ = fs_full.T_ego_cam[vc_][:3, 2]  # reference view: the remaining camera looking closest to this one
@@ -886,7 +941,7 @@ def main() -> None:
                     np.save(st_ + "_depth.npy", F.interpolate(torch.where(torch.isfinite(out.depth), out.depth, torch.zeros_like(out.depth))[None, None],
                                                               scale_factor=0.25, mode="nearest")[0, 0].half().cpu().numpy())
                     json.dump({"tick": fs.tick_idx, "ts_ns": int(fs_full.image_ts_ns[vc_]), "cam": vc_, "hold_out": args.hold_out,
-                               "log": str(cfg.get("log_path")), "K": K_t.cpu().numpy().tolist(), "T_wc": (T_we @ T_ego_cam).tolist(),
+                               "log": str(cfg.get("log_path")), "K": K_t.cpu().numpy().tolist(), "T_wc": (T_we @ T_ego_cam_real_).tolist(), "shift": args.pairs_shift, "lift": args.pairs_lift,
                                "scale": vs_, "y0": vy0_}, open(st_ + ".json", "w"))
             keep = None
             if observed is not None and (refiner is not None or temporal is not None):
@@ -960,6 +1015,8 @@ def main() -> None:
                     img = (img_raw_ + (r_ - 0.5) * 2.0).clamp(0, 1)
                     res_stab.push(r_.clamp(0, 1))
                 else:
+                    if hasattr(refiner, "set_aux"):
+                        refiner.set_aux(alpha_map, out.depth)
                     img = refiner(img.clamp(0, 1), keep if cfg.get("refine_mode", "masked") == "masked" else None,
                                   **({"ref": ref_} if ref_ is not None else {}))
                     if res_stab is not None:
@@ -1032,7 +1089,7 @@ def main() -> None:
                                 * (1 - wg_) * (wa_ > 0.02).float()
                             mo_ = (mo_ + cor_[0].permute(1, 2, 0)).clamp(0, 1)
                         img = img * (1 - mm_) + mo_ * mm_
-                if cfg.get("refine") == "rvfixer" and stab is not None:  # our car is a 3D model the completer never saw
+                if cfg.get("refine") in ("rvfixer", "rvfix") and stab is not None:  # our car is a 3D model the completer never saw
                     img = torch.where(ego_mask[..., None], img_map, img)
             if os.environ.get("RV_PROF_GEO") and dev.type == "cuda":
                 torch.cuda.synchronize()

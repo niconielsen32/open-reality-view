@@ -88,6 +88,13 @@ class Boxes:
                 idx[sel] = self.label(p[sel], t[sel] if torch.is_tensor(t) else t, False,
                                       margin[sel] if torch.is_tensor(margin) else margin, ground)
             return idx
+        if p.shape[0] * len(self) > 200_000_000:  # crowded scene (hundreds of boxes): in chunks, bounded memory
+            step = max(200_000_000 // len(self), 1)
+            for i in range(0, p.shape[0], step):
+                sl = slice(i, i + step)
+                idx[sl] = self.label(p[sl], t[sl] if torch.is_tensor(t) else t, False,
+                                     margin[sl] if torch.is_tensor(margin) else margin, ground)
+            return idx
         dt = (t - self.t_ref).float()[:, None] if torch.is_tensor(t) else (t - self.t_ref)
         # candidates by distance to the box EDGE, not its centre (W45): a point at the front of a 12 m bus is 6 m
         # from the bus centre but can be < 3 m from a parked car's centre, so the bus was never tested and its
@@ -156,6 +163,9 @@ class LidarOracleSource:
         self.edge_filter_movers = False
         self.far_live_m = 0.0
         self.far_ai_drop_m = 0.0
+        self.far_consensus_m = 0.0  # r42: > 0 = far AI-depth surfaces are placed by agreement over time (cell size, m)
+        self.far_consensus_hits = 6
+        self._fc = None  # (sorted cell keys, hits, mean xy, last seen)
         self.mover_soft_zone = 0.0
         self.sky_thin_filter = False
         self.keep_view_colors = False
@@ -734,11 +744,14 @@ class LidarOracleSource:
             st = st & ~self.last_fly
             if self.edge_filter_movers:
                 dy = dy & ~self.last_fly
+        self._st_mask = st
         gen = box == -3  # moved in by scene change (any category): current-moment layer only
         self.last_transient = Gaussians(pw[gen], rgb[gen], radius[gen]) if bool(gen.any()) else None
         q = getattr(self, "last_q", None)
         static = Gaussians(pw[st], rgb[st], radius[st], q=q[st] if q is not None and q.shape[0] == pw.shape[0] else None)
-        if self.far_ai_drop_m > 0:
+        if self.far_consensus_m > 0 and bool((far_ := self._far_ai(static, fs)).any()):
+            static = self._far_consensus(static, far_, fs)
+        elif self.far_ai_drop_m > 0:
             # W74: AI depth beyond this range is not stable enough frame to frame to be drawn at all (current-frame
             # far points made the far half of the picture a patchwork that changed every frame). Far scenery comes
             # from ONE source, the live camera layer; LiDAR-derived far points (road, walls) are still remembered.
@@ -751,6 +764,73 @@ class LidarOracleSource:
             static.far = ((static.xyz[:, :2] - ego_xy).norm(dim=1) > self.far_live_m) & self.last_from_ai[st]
         dyn_obs = (pw[dy], rgb[dy], radius[dy], box[dy], t_obs[dy])
         return static, dyn_obs, self._boxes, fs.tick_ts_ns / 1e9
+
+
+def _far_ai(self, static, fs):
+    """Static points whose depth comes from the depth model and that lie beyond far_ai_drop_m of the car."""
+    ego_xy = torch.tensor(fs.T_world_ego_at_tick[:2, 3], dtype=torch.float32, device=static.xyz.device)
+    st = self._st_mask
+    return ((static.xyz[:, :2] - ego_xy).norm(dim=1) > self.far_ai_drop_m) & self.last_from_ai[st]
+
+
+def _far_consensus(self, static, far, fs):
+    """r42: far surfaces from the depth model, placed by agreement over time instead of per frame.
+
+    Depth-model depth beyond the LiDAR jumps by metres between frames, so such points never land in the same map
+    voxel twice (never confirmed, r40) and drawn per frame they are a patchwork (W74). Sideways they are exact: the
+    pixel fixes the direction. So each update the far points vote into coarse ground cells; a cell that collected
+    votes in `far_consensus_hits` separate updates holds a surface, at the running mean of its votes (rays from the
+    moving car cross there). Far points in such a cell are moved along their ray to that mean and drawn as a
+    current-moment layer; far points in cells without agreement are dropped.
+    """
+    dev = static.xyz.device
+    cell, t = self.far_consensus_m, fs.tick_ts_ns / 1e9
+    ego = torch.tensor(fs.T_world_ego_at_tick[:3, 3], dtype=torch.float32, device=dev)
+    P = static.xyz[far]
+    q = torch.floor(P[:, :2].double() / cell).long()
+    key = (q[:, 0] + (1 << 20)) * (1 << 21) + (q[:, 1] + (1 << 20))
+    uq, inv, cnt = torch.unique(key, return_inverse=True, return_counts=True)
+    mxy = torch.zeros(len(uq), 2, device=dev).index_add_(0, inv, P[:, :2]) / cnt[:, None]
+    vote = cnt >= 8
+    uq_v, mxy_v = uq[vote], mxy[vote]
+    if self._fc is None:
+        self._fc = (uq_v, torch.ones(len(uq_v), device=dev), mxy_v, torch.full((len(uq_v),), t, device=dev, dtype=torch.float64))
+    else:
+        k0, n0, xy0, t0 = self._fc
+        live = t0 > t - 3.0  # a cell nobody voted for in 3 s is forgotten
+        k0, n0, xy0, t0 = k0[live], n0[live], xy0[live], t0[live]
+        allk = torch.cat([k0, uq_v])
+        k1, inv1 = torch.unique(allk, return_inverse=True)
+        n1 = torch.zeros(len(k1), device=dev).index_add_(0, inv1[: len(k0)], n0)
+        xy1 = torch.zeros(len(k1), 2, device=dev)
+        xy1[inv1[: len(k0)]] = xy0
+        t1 = torch.zeros(len(k1), device=dev, dtype=torch.float64)
+        t1[inv1[: len(k0)]] = t0
+        j = inv1[len(k0):]
+        new = n1[j] == 0
+        n1[j] += 1
+        w = torch.where(new, torch.ones_like(n1[j]), (1.0 / n1[j]).clamp(min=0.1))[:, None]
+        xy1[j] = xy1[j] + (mxy_v - xy1[j]) * w
+        t1[j] = t
+        self._fc = (k1, n1, xy1, t1)
+    k, n, xy, _ = self._fc
+    pos = torch.searchsorted(k, key).clamp(max=max(len(k) - 1, 0))
+    ok = (k[pos] == key) & (n[pos] >= self.far_consensus_hits) if len(k) else torch.zeros_like(key, dtype=torch.bool)
+    d = P - ego
+    r = d[:, :2].norm(dim=1).clamp(min=1.0)
+    r_new = ((xy[pos] - ego[:2]) * d[:, :2]).sum(1) / r if len(k) else r
+    sc = r_new / r
+    ok &= (sc > 0.8) & (sc < 1.25)
+    near = ~far
+    idx_far = torch.nonzero(far).squeeze(1)[ok]
+    xyz = torch.cat([static.xyz[near], ego + d[ok] * sc[ok, None]])
+    rgb = torch.cat([static.rgb[near], static.rgb[idx_far]])
+    rad = torch.cat([static.radius[near], static.radius[idx_far] * sc[ok]])
+    qq = torch.cat([static.q[near], static.q[idx_far]]) if static.q is not None else None
+    out = Gaussians(xyz, rgb, rad, q=qq)
+    out.far = torch.cat([torch.zeros(int(near.sum()), dtype=torch.bool, device=dev), torch.ones(int(ok.sum()), dtype=torch.bool, device=dev)])
+    self.last_far_stats = (int(far.sum()), int(ok.sum()), len(k))
+    return out
 
 
 def _harmonize_impl(self, pw, rgb, ci, cams, ground_z, t, cell=0.3, keep_s=4.0, rate=0.05, ref_cam="ring_front_center"):
@@ -835,6 +915,8 @@ def _harmonize_impl(self, pw, rgb, ci, cams, ground_z, t, cell=0.3, keep_s=4.0, 
 
 
 LidarOracleSource._harmonize = _harmonize_impl
+LidarOracleSource._far_ai = _far_ai
+LidarOracleSource._far_consensus = _far_consensus
 
 
 def _promote_static_impl(self, pw, box, cell=0.25, need=3, forget=3, count_update=True):

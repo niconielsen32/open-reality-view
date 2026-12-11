@@ -1,0 +1,79 @@
+# Licence-clean pipeline without the repair pass (raw map render). Used to generate RV-Fix training pairs.
+car_voxel_m: 0.02
+decode_scale: 1
+depth_fusion_long_side: 1036
+fill_holes: 1
+geometry_hz: 10
+hfov_deg: 75.0
+layout: demo
+log_path: ~/data/pandaset/139
+map_keep: best
+map_range_m: 120.0
+max_age_s: 30.0
+max_radius_px: 8
+max_range_m: 100.0
+max_skew_ms: 55.0
+max_static: 40000000
+min_show: 2
+near_m: 5.0
+object_voxel_m: 0.025
+painter_h: 360
+painter_mode: fill
+painter_w: 640
+projective_texture: false
+rate_hz: null
+realtime: false
+refine_mode: masked
+refine_strength: 0.5
+render_h: 810
+render_w: 1440
+sky_panorama: true
+speed: 1.0
+stride: 2
+symmetry: true
+sync_geometry: true
+texture_memory: false
+texture_memory_interval_s: 0.5
+texture_memory_slots: 6
+vehicle_completion: true
+voxel_m: 0.025
+min_neighbors: 20          # floater filter: hide isolated flying pixels / sky dots (3x3x3 cells of 25 cm)
+neighbor_cell_m: 0.25
+carve_ground_recent_s: 1.0 # keep old clean road under movers; drop only recent (shadowed) observations
+ground_fill: true          # never-seen road continues the surrounding asphalt (push-pull), no grey patches
+contact_shadows: true      # soft contact shadow under every vehicle
+shadow_strength: 0.15
+dense_movers: false        # pixel-dense pedestrians / moving cars (per-object re-scaled AI depth inside the box)
+object_refresh_m: 0.0      # re-observed object parts replace old points (no ghost shells)
+ego_car: pbr               # detailed crossover body with real-sky reflections
+appearance_cache: false
+app_cell_m: 0.05
+app_beta: 0.3
+stabilize: true            # motion-aware reprojection of the previous final frame (static: depth+pose, cars: box velocity, ego car: rig)
+stab_alpha: 0.9
+stab_alpha_mover: 0.4
+behind_fill: true
+far_field_el_deg: 0.0      # far-field band in the panorama (-6): tested, distant trees became blurry smudges -> off
+shadow_free_ground: true
+completion_underlay: true
+sky_from_depth: true
+sky_vote: true
+sky_thin_filter: true
+ground_from_map: true
+clean_render: true
+ego_sky_tint: 0.25
+ego_light: 1.2
+ego_paint: [0.46, 0.47, 0.49]
+completion_paint_roof: true
+harmonize: true
+harmonize_lum: true
+object_keep_moving_s: 0.8
+object_keep_moving_min_len_m: 5.2
+depth_edge_filter: 0.02
+object_keep_moving_long_s: 0.3
+object_keep_moving_long_len_m: 7.5
+max_range_m: 220.0
+map_range_m: 260.0
+far_ai_drop_m: 100.0
+depth_fusion: depth-anything/Depth-Anything-V2-Small-hf
+refine: null
